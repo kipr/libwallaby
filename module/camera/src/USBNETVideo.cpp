@@ -270,10 +270,12 @@ void UsbFrameProcessor::add_pframe_to_list(char * longbuf, size_t image_size, ch
 
 	// make sure the requestor receives the most recent frame
 	// so we have only a one frame queue
+	if(m_next_longbuf != nullptr)
+		free(m_next_longbuf);
 	m_next_longbuf = longbuf;
 	m_next_image_size = image_size;
 	if(m_next_object_list != nullptr)
-	free(m_next_object_list);
+		free(m_next_object_list);
 	m_next_object_list = object_list;
 #ifdef DEBUGGETPFRAMW
 	std::cout << "UsbFrameProcessor::add_pframe_to_list h: " << newFrame.rows
