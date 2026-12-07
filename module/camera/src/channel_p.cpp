@@ -137,5 +137,7 @@ ObjectVector TensorChannelImpl::findObjects(const Config &config)
 			t_object->name_len));
 	}
 
+	free(local_object_list);
+
 	return ret;
 }

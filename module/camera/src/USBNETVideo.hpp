@@ -20,6 +20,10 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
+#include <array>
+#include <cstdint>
+#include <utility>
+#include <vector>
 
 #include <opencv2/core/core.hpp>
 #include <opencv2/highgui/highgui.hpp>
@@ -35,6 +39,75 @@ extern "C"
 #include <libavutil/pixfmt.h>
 #include <libswscale/swscale.h>
 }
+
+/* Compile-time generation of the 256-entry CRC-16-CCITT (0x1021) table */
+
+#if __cplusplus >= 201703L
+static constexpr std::array<uint16_t, 256> generate_crc16_table()
+{
+        std::array<uint16_t, 256> table{};
+        for (uint16_t i = 0; i < 256; ++i)
+        {
+                uint16_t crc = i << 8;
+                for (int bit = 0; bit < 8; ++bit)
+                {
+                        if (crc & 0x8000)
+                        {
+                                crc = (crc << 1) ^ 0x1021;
+                        }
+                        else
+                        {
+                                crc <<= 1;
+                        }
+                }
+                table[i] = crc;
+        }
+        return table;
+}
+
+static constexpr auto CRC16_TABLE = generate_crc16_table();
+
+#elif __cplusplus >= 201403L
+
+/* C++14 version not implemented */
+
+#elif __cplusplus >= 201103L
+
+// Recursive helper to compute a single CRC-16 table entry (8 bit shifts)
+constexpr uint16_t compute_entry_step(uint16_t crc, int step)
+{
+    return (step == 0)
+        ? crc
+        : compute_entry_step(
+              (crc & 0x8000) ? ((crc << 1) ^ 0x1021) : (crc << 1),
+              step - 1);
+}
+
+constexpr uint16_t make_crc16_entry(uint8_t index)
+{
+    return compute_entry_step(static_cast<uint16_t>(index) << 8, 8);
+}
+
+// C++11 implementation of index_sequence
+template <std::size_t... Indices>
+struct index_sequence {};
+
+template <std::size_t N, std::size_t... Indices>
+struct make_index_sequence : make_index_sequence<N - 1, N - 1, Indices...> {};
+
+template <std::size_t... Indices>
+struct make_index_sequence<0, Indices...> : index_sequence<Indices...> {};
+
+// Expand parameter pack to populate std::array at compile time
+template <std::size_t... Indices>
+constexpr std::array<uint16_t, 256> generate_crc16_table(index_sequence<Indices...>)
+{
+    return {{ make_crc16_entry(static_cast<uint8_t>(Indices))... }};
+}
+
+constexpr auto CRC16_TABLE = generate_crc16_table(make_index_sequence<256>{});
+
+#endif
 
 class UsbFrameProcessor
 {
@@ -57,14 +130,13 @@ public:
 
   ~UsbFrameProcessor(void) throw();
   bool get_pframe_from_list(cv::OutputArray image, char* & object_list); // AVFrame& newFrame);
-  //cv::Mat m_next_frame;
-  char * m_next_longbuf;
-  size_t m_next_image_size;
+  std::vector<uint8_t> *  m_next_longbuf = nullptr;;
 
-  //void add_pframe_to_list(cv::Mat &newFrame, char * object_list);
-  void add_pframe_to_list(char * longbuf, size_t object_size, char * object_list);
+  void add_pframe_to_list(std::vector<uint8_t> * longbuf,  char * object_list);
 
-  char * m_next_object_list;
+  uint16_t compute_crc16(const std::vector<uint8_t>& data);
+
+  char * m_next_object_list = nullptr;
 
 private:
   void run_vfp();
@@ -89,6 +161,7 @@ public:
   //bool read(cv::Mat* Image) override;
   bool read(cv::OutputArray image) override;
   static char * m_object_list;
+  // Stored in read-only memory (.rodata) at compile time
 
 private:
   bool m_udp_opened;

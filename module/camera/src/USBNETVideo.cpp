@@ -2,6 +2,7 @@
 #include "opencv2/opencv.hpp"
 #include "opencv2/imgcodecs.hpp"
 #include "KIPRnet.hpp"
+#include <chrono>
 
 #include <unistd.h>
 #include <poll.h>
@@ -13,8 +14,9 @@
 #include <netinet/tcp.h>
 #include <fcntl.h>
 
-
 #include <opencv2/core/utils/logger.hpp>
+
+#include "JpegStrictDecode.hpp"
 
 #define DEST_PIXEL_FMT AV_PIX_FMT_BGR24
 #define AI_CAMERA_H 720
@@ -66,7 +68,7 @@ cv::utils::logging::setLogLevel(cv::utils::logging::LOG_LEVEL_VERBOSE);
 
   	while (!m_vdr_running)
 	{
-		std::this_thread::sleep_for(std::chrono::milliseconds(20));
+		std::this_thread::yield();
 	}
 
 	std::cout << "UsbFrameProcessor initialized" << std::endl;
@@ -89,6 +91,17 @@ cv::utils::logging::setLogLevel(cv::utils::logging::LOG_LEVEL_VERBOSE);
  	}
 	// Cleanup
 	std::cout << "UsbFrameProcessor - terminated" << std::endl << std::flush;
+}
+
+// Fast O(N) byte-by-byte table lookup
+
+uint16_t UsbFrameProcessor::compute_crc16(const std::vector<uint8_t>& data) {
+    uint16_t crc = 0xFFFF;
+    for (uint8_t byte : data) {
+        uint8_t index = static_cast<uint8_t>((crc >> 8) ^ byte);
+        crc = (crc << 8) ^ CRC16_TABLE[index];
+    }
+    return crc;
 }
 
 void UsbFrameProcessor::run_vdr()
@@ -142,14 +155,16 @@ void UsbFrameProcessor::run_vdr()
 
 	clock_t last_cycle = clock();
 
-	while (true) {
+	while (true)
+	{
 		size_t image_size;
 start_block:
 		if(!m_udp_video_up)
 			break;
 		// Block until receive message from a client
 
-		do {
+		do
+		{
 			socklen_t soc_len = sizeof(m_cliaddr); // len is value/resuslt
 			recvMsgSize = recvfrom(m_sockfd, (char *)buffer, BUF_LEN, 0,
 			(struct sockaddr *)&m_cliaddr, &soc_len);
@@ -165,12 +180,14 @@ header_found:
 
 		image_size = total_pack;
 		total_pack = 1 + (image_size - 1) / PACK_SIZE;
-
+#ifdef DEBUGVIDEO
 		cout << "expected number of packets: " << total_pack << " HeaderSize " << recvMsgSize << " image_size " << image_size << endl;
-		char * longbuf = new char[total_pack * PACK_SIZE];
+#endif
+		std::vector<uint8_t> * longbuf = new std::vector<uint8_t>(image_size);
 		
 		char * object_list;
 		int object_count;
+		uint16_t CRC_sent;
 
 		if(recvMsgSize > (2*sizeof(int)))
 		{
@@ -178,34 +195,56 @@ header_found:
 			object_list = new char[sizeof(int) + (object_count * sizeof(object_detection))];
 			memcpy(object_list, buffer + sizeof(int),
 				sizeof(int) + (object_count * sizeof(object_detection)));
+			memcpy(&CRC_sent, buffer + sizeof(int) + sizeof(int) + (object_count * sizeof(object_detection)), sizeof(uint16_t));
 		}
 		else object_list = nullptr;
 
-		for (int i = 0; i < total_pack; i++) {
+		unsigned char * longbuf_data = longbuf->data();
+		int data_left = image_size;
 
-		socklen_t soc_len = sizeof(m_cliaddr); // len is value/resuslt
-		recvMsgSize = recvfrom(m_sockfd, (char *)buffer, BUF_LEN, 0,
-				(struct sockaddr *)&m_cliaddr, &soc_len);
-		if ((int)recvMsgSize < 0)
+		for (int i = 0; i < total_pack; i++)
 		{
-			std::cout << "run_vdr-frame element: " << strerror(errno) << std::endl;
-			free(longbuf);
-			longbuf = nullptr;
-			goto start_block;
+			socklen_t soc_len = sizeof(m_cliaddr); // len is value/resuslt
+			recvMsgSize = recvfrom(m_sockfd, (char *)buffer, BUF_LEN, 0,
+				(struct sockaddr *)&m_cliaddr, &soc_len);
+			if ((int)recvMsgSize < 0)
+			{
+				std::cout << "run_vdr-frame element: " << strerror(errno) << std::endl;
+				delete longbuf;
+				longbuf = nullptr;
+				delete object_list;
+				object_list = nullptr;
+				goto start_block;
+			}
+			if (recvMsgSize != PACK_SIZE) {
+				cerr << "Received unexpected size pack:" << recvMsgSize << endl << std::flush;
+				delete longbuf;
+				longbuf = nullptr;
+				delete object_list;
+				object_list = nullptr;
+				goto header_found;   // must be start of a new block
+			}
+			if(data_left > recvMsgSize)
+				memcpy( & longbuf_data[i * PACK_SIZE], buffer, recvMsgSize);
+			else
+				memcpy( & longbuf_data[i * PACK_SIZE], buffer, data_left);
+
+			data_left -= recvMsgSize;
 		}
-		if (recvMsgSize != PACK_SIZE) {
-			cerr << "Received unexpected size pack:" << recvMsgSize << endl << std::flush;
-			free(longbuf);
+
+		uint16_t CRC_received =  compute_crc16(*longbuf);
+		if(CRC_received != CRC_sent)
+		{
+			std::cout << "CRC mismatch - frame dropped " << CRC_received << " " << CRC_sent << std::endl;
+			delete longbuf;
 			longbuf = nullptr;
-			goto header_found;   // must be start of a new block
-                }
-		memcpy( & longbuf[i * PACK_SIZE], buffer, recvMsgSize);
-	}
-
-	//add_pframe_to_list(frame, object_list);
-
-	add_pframe_to_list(longbuf, image_size, object_list);
-
+			delete object_list;
+			object_list = nullptr;
+		}
+		else
+		{
+			add_pframe_to_list(longbuf, object_list);
+		}
 	}
 	
 	close(m_sockfd);
@@ -216,17 +255,20 @@ header_found:
 bool UsbFrameProcessor::get_pframe_from_list(cv::OutputArray image, char* & object_list)
 {
 	unsigned long wait_time = 0;
-	char * longbuf;
-	size_t image_size;
+	std::vector<uint8_t> * longbuf;
 tryagain:
+	auto start_time = std::chrono::high_resolution_clock::now();
+
 	while (!m_new_frame)
 	{
 		// wait until we get something in the vector
-		std::this_thread::sleep_for(std::chrono::milliseconds(FRAME_SLEEP_TIME));
+		//std::this_thread::sleep_for(std::chrono::milliseconds(FRAME_SLEEP_TIME));
+		std::this_thread::yield();
 		if (!m_udp_video_up)
 			return false;
+		auto now = std::chrono::high_resolution_clock::now();
 
-		wait_time += FRAME_SLEEP_TIME;
+		wait_time = std::chrono::duration_cast<std::chrono::milliseconds>(now - start_time).count();
 		if (wait_time > FRAME_TIMEOUT)
 		{
 			std::cout << "Frame timeout" << std::endl
@@ -237,7 +279,6 @@ tryagain:
 
 	m_vid_frame_mutex.lock();
 
-	image_size = m_next_image_size;
 	object_list = m_next_object_list;
 	longbuf = m_next_longbuf;
 	m_next_longbuf = nullptr;
@@ -245,37 +286,36 @@ tryagain:
 	m_new_frame = false;
 	m_vid_frame_mutex.unlock();
 
+	StrictJpegDecoder decoder;
 
-size_t maxlen = 3;
-        Mat frame = imdecode(std::vector<uchar>(longbuf, longbuf+image_size), IMREAD_COLOR|IMREAD_ANYDEPTH|IMREAD_IGNORE_ORIENTATION);
+	cv::Mat frame = decoder.decodeValidFrame(*longbuf);
 
         if(frame.data == NULL)
         {
                 cerr << "decode error - frame data is null" << endl;
-                free(longbuf);
+                delete longbuf;
 		longbuf = nullptr;
 		goto tryagain;
         }
         image.create(frame.rows, frame.cols, CV_8UC3);
         frame.copyTo(image.getMatRef());
 
-        free(longbuf);
+        delete longbuf;
 
 	return true;
 }
 
-void UsbFrameProcessor::add_pframe_to_list(char * longbuf, size_t image_size, char * object_list)
+void UsbFrameProcessor::add_pframe_to_list(std::vector<uint8_t> * longbuf, char * object_list)
 {
 	m_vid_frame_mutex.lock();
 
 	// make sure the requestor receives the most recent frame
 	// so we have only a one frame queue
 	if(m_next_longbuf != nullptr)
-		free(m_next_longbuf);
+		delete m_next_longbuf;
 	m_next_longbuf = longbuf;
-	m_next_image_size = image_size;
 	if(m_next_object_list != nullptr)
-		free(m_next_object_list);
+		delete m_next_object_list;
 	m_next_object_list = object_list;
 #ifdef DEBUGGETPFRAMW
 	std::cout << "UsbFrameProcessor::add_pframe_to_list h: " << newFrame.rows
@@ -313,6 +353,8 @@ bool UsbnetVideo::read(cv::OutputArray image)
 	if (isOpened())
 	{
 		retval = m_data_receiver->get_pframe_from_list(image, object_list);
+		if(m_object_list != nullptr)
+			free(m_object_list);
 
 		m_object_list = object_list;
 	}
